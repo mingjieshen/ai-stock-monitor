@@ -78,6 +78,39 @@ class PortfolioRepository {
     );
   }
 
+  /// Persists an AI diagnosis report for later display in the AI tab.
+  Future<void> insertAiReport({
+    required String reportDate,
+    required String modelUsed,
+    required String riskLevel,
+    required int riskScore,
+    required String content,
+    DateTime? generatedAt,
+  }) async {
+    final db = await _appDatabase.database;
+    await db.insert(AppDatabase.aiReportsTable, <String, Object?>{
+      'report_date': reportDate,
+      'model_used': modelUsed,
+      'risk_level': riskLevel,
+      'risk_score': riskScore,
+      'content': content,
+      'generated_at': (generatedAt ?? DateTime.now()).millisecondsSinceEpoch,
+    });
+  }
+
+  /// Returns AI diagnosis reports ordered by newest first.
+  Future<List<Map<String, Object?>>> getAiReports({int limit = 10}) async {
+    if (limit <= 0) {
+      return const <Map<String, Object?>>[];
+    }
+    final db = await _appDatabase.database;
+    return db.query(
+      AppDatabase.aiReportsTable,
+      orderBy: 'generated_at DESC, id DESC',
+      limit: limit,
+    );
+  }
+
   static Holding _holdingFromRow(Map<String, Object?> row) {
     final rawCost = row['cost_price'];
     return Holding(
