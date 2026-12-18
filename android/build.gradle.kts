@@ -1,5 +1,8 @@
 allprojects {
     repositories {
+        // Aliyun mirrors first for faster downloads in China; official repos kept as fallback
+        maven { url = uri("https://maven.aliyun.com/repository/google") }
+        maven { url = uri("https://maven.aliyun.com/repository/central") }
         google()
         mavenCentral()
     }

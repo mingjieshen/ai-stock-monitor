@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.personal.stockmonitor.ai_stock_monitor"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 37 // flutter_local_notifications requires SDK 37; android-37.0 platform is installed
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
