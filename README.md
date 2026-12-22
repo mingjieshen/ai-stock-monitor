@@ -203,4 +203,8 @@ flutter build apk --debug
 - Android 桌面小组件(原生 Kotlin)
 - 自选股分组与多设备同步(本地局域网同步,保持无云端)
 
+## 开源协议
 
+本项目采用 [GNU General Public License v3.0](LICENSE) 开源。
+
+Copyright (C) 2026 尼古拉斯
