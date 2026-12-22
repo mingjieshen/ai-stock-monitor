@@ -7,11 +7,20 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/constants/llm_presets.dart';
-import '../../monitor/data/monitor_config_repository.dart';
+import '../../../core/services/speech_service.dart';
+import '../../monitor/data/subscription_repository.dart';
 import '../../monitor/domain/monitor_config.dart';
-import '../../monitor/services/background_monitor_service.dart';
+import '../../monitor/presentation/alert_history_screen.dart';
+import '../../monitor/presentation/monitor_config_provider.dart';
+import '../../settings/data/font_scale_repository.dart';
+import '../../settings/presentation/config_transfer_section.dart';
+import '../../settings/presentation/font_scale_provider.dart';
+import '../../sim_trading/data/ai_sim_settings_repository.dart';
+import '../../sim_trading/presentation/ai_sim_screen.dart';
 import '../data/llm_settings_repository.dart';
 import '../domain/llm_provider_config.dart';
+import 'collapsible_section.dart';
+import '../../help/presentation/help_screen.dart';
 
 // ---------------------------------------------------------------------------
 // Providers
@@ -21,14 +30,6 @@ import '../domain/llm_provider_config.dart';
 /// implementation to avoid touching `flutter_secure_storage`.
 final llmSettingsRepositoryProvider = Provider<LlmSettingsRepository>((ref) {
   return LlmSettingsRepository();
-});
-
-/// Persistence for polling interval and alert thresholds. Override in tests
-/// with an in-memory implementation to avoid touching `shared_preferences`.
-final monitorConfigRepositoryProvider = Provider<MonitorConfigRepository>((
-  ref,
-) {
-  return MonitorConfigRepository();
 });
 
 /// Active LLM provider configuration (preset or custom endpoint).
@@ -77,51 +78,19 @@ final activeLlmProviderProvider =
       ActiveLlmProviderNotifier.new,
     );
 
-/// Monitor config persisted in `shared_preferences` and pushed to the
-/// foreground service whenever it changes.
-class MonitorConfigNotifier extends AsyncNotifier<MonitorConfig> {
+/// Revision counter bumped by external writers of LLM settings (e.g. the
+/// config import flow) so the settings screen reloads its local controllers
+/// and reflects changes immediately instead of only after a restart.
+class LlmSettingsRevisionNotifier extends Notifier<int> {
   @override
-  Future<MonitorConfig> build() {
-    return ref.watch(monitorConfigRepositoryProvider).loadConfig();
-  }
+  int build() => 0;
 
-  /// Updates in-memory state, persists [config] and, when the foreground
-  /// service is wired, applies the new settings via
-  /// [BackgroundMonitorService.startOrUpdateService].
-  ///
-  /// Never throws; platform channel failures are logged and ignored.
-  Future<void> updateConfig(MonitorConfig config) async {
-    if (!ref.mounted) {
-      return;
-    }
-    final repository = ref.read(monitorConfigRepositoryProvider);
-    final service = BackgroundMonitorService.instance;
-    state = AsyncData(config);
-
-    try {
-      await repository.saveConfig(config);
-    } catch (error, stackTrace) {
-      debugPrint(
-        'MonitorConfigNotifier: saveConfig failed: $error\n$stackTrace',
-      );
-    }
-    if (service == null) {
-      return;
-    }
-    try {
-      await service.startOrUpdateService(config);
-    } catch (error, stackTrace) {
-      debugPrint(
-        'MonitorConfigNotifier: startOrUpdateService failed: '
-        '$error\n$stackTrace',
-      );
-    }
-  }
+  void bump() => state = state + 1;
 }
 
-final monitorConfigProvider =
-    AsyncNotifierProvider<MonitorConfigNotifier, MonitorConfig>(
-      MonitorConfigNotifier.new,
+final llmSettingsRevisionProvider =
+    NotifierProvider<LlmSettingsRevisionNotifier, int>(
+      LlmSettingsRevisionNotifier.new,
     );
 
 // ---------------------------------------------------------------------------
@@ -150,12 +119,22 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   final Dio _dio = Dio();
 
   ProviderSubscription<AsyncValue<MonitorConfig>>? _monitorSubscription;
+  ProviderSubscription<int>? _llmRevisionSubscription;
 
   MonitorConfig _monitorConfig = const MonitorConfig();
   bool _inInitState = false;
   final TextEditingController _takeProfitController = TextEditingController();
   final TextEditingController _stopLossController = TextEditingController();
   String? _monitorError;
+
+  bool _announceNotifyEnabled = false;
+  bool _researchNotifyEnabled = false;
+  bool _autoReviewEnabled = false;
+  bool _alertAiInsightEnabled = true;
+  bool _alertSpeechEnabled = false;
+  bool _aiSimEnabled = false;
+  String _autoReviewTime = '16:00';
+  final SpeechService _speechService = SpeechService();
 
   LlmProviderId _selectedProvider = LlmProviderId.deepseek;
   final TextEditingController _apiKeyController = TextEditingController();
@@ -186,13 +165,132 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       },
       fireImmediately: true,
     );
+    _llmRevisionSubscription = ref.listenManual<int>(
+      llmSettingsRevisionProvider,
+      (previous, next) {
+        if (previous != null && next > previous) {
+          unawaited(_loadLlmSettings(force: true));
+        }
+      },
+    );
     _inInitState = false;
     unawaited(_loadLlmSettings());
+    unawaited(_loadSubscriptionSettings());
+  }
+
+  Future<void> _loadSubscriptionSettings() async {
+    final repository = SubscriptionRepository();
+    try {
+      final values = await Future.wait<Object>(<Future<Object>>[
+        repository.isAnnounceNotifyEnabled(),
+        repository.isResearchNotifyEnabled(),
+        repository.isAutoReviewEnabled(),
+        repository.getAutoReviewTime(),
+        repository.isAlertAiInsightEnabled(),
+        repository.isAlertSpeechEnabled(),
+        AiSimSettingsRepository().isEnabled(),
+      ]);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _announceNotifyEnabled = values[0] as bool;
+        _researchNotifyEnabled = values[1] as bool;
+        _autoReviewEnabled = values[2] as bool;
+        _autoReviewTime = values[3] as String;
+        _alertAiInsightEnabled = values[4] as bool;
+        _alertSpeechEnabled = values[5] as bool;
+        _aiSimEnabled = values[6] as bool;
+      });
+    } catch (error, stackTrace) {
+      debugPrint('SettingsScreen: load subscription settings failed: '
+          '$error\n$stackTrace');
+    }
+  }
+
+  Future<void> _setAnnounceNotify(bool value) async {
+    setState(() => _announceNotifyEnabled = value);
+    await SubscriptionRepository().setAnnounceNotifyEnabled(value);
+  }
+
+  Future<void> _setResearchNotify(bool value) async {
+    setState(() => _researchNotifyEnabled = value);
+    await SubscriptionRepository().setResearchNotifyEnabled(value);
+  }
+
+  Future<void> _setAlertAiInsight(bool value) async {
+    setState(() => _alertAiInsightEnabled = value);
+    await SubscriptionRepository().setAlertAiInsightEnabled(value);
+  }
+
+  Future<void> _setAlertSpeech(bool value) async {
+    setState(() => _alertSpeechEnabled = value);
+    await SubscriptionRepository().setAlertSpeechEnabled(value);
+  }
+
+  Future<void> _setAiSimEnabled(bool value) async {
+    setState(() => _aiSimEnabled = value);
+    await AiSimSettingsRepository().setEnabled(value);
+  }
+
+  Future<void> _toggleTestSpeech() async {
+    if (_speechService.speaking.value) {
+      await _speechService.stop();
+      return;
+    }
+    final ok = await _speechService.speak(
+      '灵犀盘语音播报测试。触发预警时,我会像这样朗读提醒内容。',
+    );
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            ok
+                ? '语音播报正常。若没有听到声音,请检查系统媒体音量。'
+                : '语音播报失败:请检查系统是否安装了可用的 TTS 语音引擎'
+                    '(设置 → 辅助功能 → 文字转语音)并下载中文语音包。',
+          ),
+        ),
+      );
+  }
+
+  Future<void> _setAutoReviewEnabled(bool value) async {
+    setState(() => _autoReviewEnabled = value);
+    await SubscriptionRepository().setAutoReviewEnabled(value);
+  }
+
+  Future<void> _pickAutoReviewTime() async {
+    final initial = _parseHhMm(_autoReviewTime);
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay(hour: initial.$1, minute: initial.$2),
+    );
+    if (picked == null || !mounted) {
+      return;
+    }
+    final hhmm =
+        '${picked.hour.toString().padLeft(2, '0')}:'
+        '${picked.minute.toString().padLeft(2, '0')}';
+    setState(() => _autoReviewTime = hhmm);
+    await SubscriptionRepository().setAutoReviewTime(hhmm);
+  }
+
+  static (int, int) _parseHhMm(String raw) {
+    final match = RegExp(r'^(\d{1,2}):(\d{2})$').firstMatch(raw.trim());
+    if (match == null) {
+      return (16, 0);
+    }
+    return (int.tryParse(match.group(1)!) ?? 16, int.tryParse(match.group(2)!) ?? 0);
   }
 
   @override
   void dispose() {
     _monitorSubscription?.close();
+    _llmRevisionSubscription?.close();
     _takeProfitController.dispose();
     _stopLossController.dispose();
     _apiKeyController.dispose();
@@ -286,6 +384,38 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       ..showSnackBar(const SnackBar(content: Text('监控设置已保存')));
   }
 
+  /// Resets the monitor settings (interval, thresholds, trading-hours switch)
+  /// back to their defaults after a confirmation.
+  Future<void> _handleResetMonitorDefaults() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('恢复默认监控设置?'),
+        content: const Text(
+          '将恢复轮询间隔 15 分钟、仅交易时段轮询、急涨急跌 1.5%、'
+          '日内波动 3%、止盈 12%、止损 -8%。',
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('恢复默认'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+    const defaults = MonitorConfig();
+    _takeProfitController.text = defaults.takeProfitPct.toString();
+    _stopLossController.text = defaults.stopLossPct.toString();
+    await _persistMonitorConfig(defaults, showFeedback: true);
+  }
+
   Future<void> _handleSaveThresholdInputs() async {
     final takeProfit = double.tryParse(_takeProfitController.text.trim());
     final stopLoss = double.tryParse(_stopLossController.text.trim());
@@ -312,7 +442,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   // LLM settings
   // -------------------------------------------------------------------------
 
-  Future<void> _loadLlmSettings() async {
+  Future<void> _loadLlmSettings({bool force = false}) async {
     final repository = ref.read(llmSettingsRepositoryProvider);
     try {
       final activeId = await repository.getActiveProviderId();
@@ -323,14 +453,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         return;
       }
       setState(() {
-        if (!_llmUserInteracted) {
+        // `force` is used after a config import, which intentionally
+        // overwrites storage even when the user already edited fields here.
+        if (!_llmUserInteracted || force) {
           _selectedProvider = activeId;
           _apiKeyController.text = apiKey;
         }
-        if (_customBaseUrlController.text.isEmpty) {
+        if (_customBaseUrlController.text.isEmpty || force) {
           _customBaseUrlController.text = customBaseUrl;
         }
-        if (_customModelNameController.text.isEmpty) {
+        if (_customModelNameController.text.isEmpty || force) {
           _customModelNameController.text = customModelName;
         }
       });
@@ -691,7 +823,47 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             _buildMonitorSection(theme),
+            _buildAiSimSection(theme),
+            _buildDisplaySection(theme),
             _buildLlmSection(theme),
+            _buildSubscriptionSection(theme),
+            const ConfigTransferSection(),
+            CollapsibleSection(
+              key: const ValueKey<String>('section-tools'),
+              icon: Icons.build_outlined,
+              title: '工具',
+              child: Column(
+                children: <Widget>[
+                  ListTile(
+                    leading: const Icon(Icons.notifications_outlined),
+                    title: const Text('预警记录'),
+                    subtitle: const Text('查看历史急涨急跌、止盈止损等预警'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const AlertHistoryScreen(),
+                        ),
+                      );
+                    },
+                  ),
+                  const Divider(height: 1),
+                  ListTile(
+                    leading: const Icon(Icons.help_outline),
+                    title: const Text('帮助与使用说明'),
+                    subtitle: const Text('功能总览、使用方式与常见问题'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const HelpScreen(),
+                        ),
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ),
           ],
         ),
       ),
@@ -701,19 +873,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Widget _buildMonitorSection(ThemeData theme) {
     final neutral = theme.colorScheme.onSurfaceVariant;
     final labelStyle = theme.textTheme.bodySmall?.copyWith(color: neutral);
-    return Card(
-      margin: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            _SectionTitle(
-              icon: Icons.schedule,
-              title: '监控设置',
-              color: theme.colorScheme.primary,
-            ),
-            const SizedBox(height: 12),
+    return CollapsibleSection(
+      key: const ValueKey<String>('section-monitor'),
+      icon: Icons.schedule,
+      title: '监控设置',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const SizedBox(height: 2),
             Text('轮询间隔', style: labelStyle),
             const SizedBox(height: 8),
             Wrap(
@@ -756,7 +923,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             const Divider(height: 24),
             _ThresholdSlider(
               key: const ValueKey<String>('rapid-move-slider'),
-              title: '15分钟急涨急跌阈值',
+              title: '${_monitorConfig.intervalMinutes}分钟急涨急跌阈值',
               valueText:
                   '±${_monitorConfig.rapidMoveThresholdPct.toStringAsFixed(1)}%',
               value: _monitorConfig.rapidMoveThresholdPct
@@ -865,18 +1032,214 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               _InlineMessage(message: _monitorError!, isError: true),
             ],
             const SizedBox(height: 12),
-            Align(
-              alignment: Alignment.centerRight,
-              child: FilledButton.tonalIcon(
-                key: const ValueKey<String>('save-monitor-button'),
-                onPressed: () => unawaited(_handleSaveThresholdInputs()),
-                icon: const Icon(Icons.save_outlined),
-                label: const Text('保存监控设置'),
-              ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: <Widget>[
+                TextButton.icon(
+                  key: const ValueKey<String>('reset-monitor-button'),
+                  onPressed: () => unawaited(_handleResetMonitorDefaults()),
+                  icon: const Icon(Icons.restart_alt, size: 18),
+                  label: const Text('恢复默认设置'),
+                ),
+                const SizedBox(width: 4),
+                FilledButton.tonalIcon(
+                  key: const ValueKey<String>('save-monitor-button'),
+                  onPressed: () => unawaited(_handleSaveThresholdInputs()),
+                  icon: const Icon(Icons.save_outlined),
+                  label: const Text('保存监控设置'),
+                ),
+              ],
+            ),
+          ],
+        ),
+    );
+  }
+
+  /// AI paper-trading settings: master switch + shortcut to the account page.
+  Widget _buildAiSimSection(ThemeData theme) {
+    return CollapsibleSection(
+      key: const ValueKey<String>('section-ai-sim'),
+      icon: Icons.auto_graph,
+      title: 'AI 自主模拟盘',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const SizedBox(height: 2),
+          SwitchListTile(
+            key: const ValueKey<String>('ai-sim-enabled-switch'),
+            contentPadding: EdgeInsets.zero,
+            title: const Text('开启 AI 自主模拟盘'),
+            subtitle: const Text(
+              '开启后，每个轮询周期（仅 A 股交易时段）由 AI 自动决定买入 / 卖出；'
+              '本金 10 万虚拟资金，决策使用已配置的大模型，会消耗少量 token',
+            ),
+            value: _aiSimEnabled,
+            onChanged: (value) => unawaited(_setAiSimEnabled(value)),
+          ),
+          ListTile(
+            key: const ValueKey<String>('open-ai-sim-tile'),
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.show_chart),
+            title: const Text('查看 AI 自主模拟盘'),
+            subtitle: const Text('AI 持仓、交易记录与盈亏曲线'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const AiSimScreen()),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Display settings: global font scale, applied immediately.
+  Widget _buildDisplaySection(ThemeData theme) {
+    final neutral = theme.colorScheme.onSurfaceVariant;
+    final scale =
+        ref.watch(fontScaleProvider).value ?? FontScaleRepository.defaultScale;
+    return CollapsibleSection(
+      key: const ValueKey<String>('section-display'),
+      icon: Icons.text_fields,
+      title: '显示',
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text('字体大小', style: theme.textTheme.titleSmall),
+            const SizedBox(height: 4),
+            Text(
+              '立即生效，只放大文字、不影响布局',
+              style: theme.textTheme.bodySmall?.copyWith(color: neutral),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                for (final preset in FontScaleRepository.presets)
+                  ChoiceChip(
+                    key: ValueKey<String>(
+                      'font-scale-${preset.toStringAsFixed(2)}',
+                    ),
+                    label: Text(_fontScaleLabel(preset)),
+                    selected: (scale - preset).abs() < 0.001,
+                    onSelected: (_) =>
+                        ref.read(fontScaleProvider.notifier).setScale(preset),
+                  ),
+              ],
             ),
           ],
         ),
       ),
+    );
+  }
+
+  static String _fontScaleLabel(double scale) {
+    if (scale < 0.9) {
+      return '小';
+    }
+    if (scale < 1.05) {
+      return '标准';
+    }
+    if (scale < 1.25) {
+      return '大';
+    }
+    return '特大';
+  }
+
+  Widget _buildSubscriptionSection(ThemeData theme) {
+    return CollapsibleSection(
+      key: const ValueKey<String>('section-subscription'),
+      icon: Icons.notifications_active_outlined,
+      title: '订阅与推送',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const SizedBox(height: 2),
+            SwitchListTile(
+              key: const ValueKey<String>('announce-notify-switch'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('持仓公告推送'),
+              subtitle: const Text(
+                '持仓个股发布新公告时通知;首次开启会静默建立基线,只推送之后的新公告',
+              ),
+              value: _announceNotifyEnabled,
+              onChanged: (value) => unawaited(_setAnnounceNotify(value)),
+            ),
+            SwitchListTile(
+              key: const ValueKey<String>('research-notify-switch'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('研报推送'),
+              subtitle: const Text('持仓个股出现新研报时通知(评级/机构/标题)'),
+              value: _researchNotifyEnabled,
+              onChanged: (value) => unawaited(_setResearchNotify(value)),
+            ),
+            SwitchListTile(
+              key: const ValueKey<String>('ai-insight-switch'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('AI 异动解读'),
+              subtitle: const Text(
+                '急涨急跌预警后,AI 结合最新资讯分析原因并追加推送解读'
+                '(每只股票每小时最多一次;需要已配置 API Key)',
+              ),
+              value: _alertAiInsightEnabled,
+              onChanged: (value) => unawaited(_setAlertAiInsight(value)),
+            ),
+            SwitchListTile(
+              key: const ValueKey<String>('alert-speech-switch'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('语音播报预警'),
+              subtitle: const Text(
+                '触发急涨急跌、止盈止损等预警时,用系统语音朗读提醒内容',
+              ),
+              value: _alertSpeechEnabled,
+              onChanged: (value) => unawaited(_setAlertSpeech(value)),
+            ),
+            ValueListenableBuilder<bool>(
+              valueListenable: _speechService.speaking,
+              builder: (context, isSpeaking, _) => TextButton.icon(
+                key: const ValueKey<String>('speech-test-button'),
+                onPressed: () => unawaited(_toggleTestSpeech()),
+                icon: Icon(
+                  isSpeaking
+                      ? Icons.stop_circle_outlined
+                      : Icons.volume_up_outlined,
+                  size: 18,
+                ),
+                label: Text(isSpeaking ? '停止播报' : '播放测试语音'),
+              ),
+            ),
+            const Divider(height: 20),
+            SwitchListTile(
+              key: const ValueKey<String>('auto-review-switch'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('每日自动复盘'),
+              subtitle: const Text(
+                '收盘后自动生成 AI 复盘报告并推送;需要已配置大模型 API Key',
+              ),
+              value: _autoReviewEnabled,
+              onChanged: (value) => unawaited(_setAutoReviewEnabled(value)),
+            ),
+            ListTile(
+              key: const ValueKey<String>('auto-review-time-tile'),
+              contentPadding: EdgeInsets.zero,
+              enabled: _autoReviewEnabled,
+              title: const Text('复盘时间'),
+              trailing: Text(
+                _autoReviewTime,
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              onTap: _autoReviewEnabled
+                  ? () => unawaited(_pickAutoReviewTime())
+                  : null,
+            ),
+          ],
+        ),
     );
   }
 
@@ -886,19 +1249,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final preset = llmPresetById(_selectedProvider);
     final isCustom = _selectedProvider == LlmProviderId.custom;
 
-    return Card(
-      margin: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            _SectionTitle(
-              icon: Icons.smart_toy_outlined,
-              title: '大模型配置（BYOK）',
-              color: theme.colorScheme.primary,
-            ),
-            const SizedBox(height: 6),
+    return CollapsibleSection(
+      key: const ValueKey<String>('section-llm'),
+      icon: Icons.smart_toy_outlined,
+      title: '大模型配置（BYOK）',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const SizedBox(height: 2),
             Text('API Key 仅保存在本机安全存储中，不会上传到任何第三方服务器。', style: labelStyle),
             const SizedBox(height: 12),
             Text('模型厂商', style: labelStyle),
@@ -1031,36 +1389,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class _SectionTitle extends StatelessWidget {
-  const _SectionTitle({
-    required this.icon,
-    required this.title,
-    required this.color,
-  });
-
-  final IconData icon;
-  final String title;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Row(
-      children: <Widget>[
-        Icon(icon, size: 20, color: color),
-        const SizedBox(width: 8),
-        Text(
-          title,
-          style: theme.textTheme.titleMedium?.copyWith(
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-      ],
     );
   }
 }

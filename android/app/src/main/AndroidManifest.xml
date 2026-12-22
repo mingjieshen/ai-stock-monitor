@@ -1,4 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 联网拉取行情数据所需权限；debug 版由 debug/AndroidManifest.xml 提供，release 版必须在此声明 -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- 后台盯盘前台服务与系统预警通知所需权限 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -8,7 +10,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
-        android:label="ai_stock_monitor"
+        android:label="灵犀盘"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity
@@ -50,6 +52,11 @@
 
          In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin. -->
     <queries>
+        <!-- flutter_tts: Android 11+ 需要声明 TTS_SERVICE 可见性,
+             否则无法发现系统语音合成引擎,语音播报会静默失效 -->
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>

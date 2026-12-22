@@ -23,7 +23,11 @@ import 'monitor_config.dart';
 /// day, while deeper moves (higher tier) or a different alert type can still
 /// fire again.
 class VolatilityEvaluator {
-  VolatilityEvaluator({DateTime Function()? now}) : _now = now ?? DateTime.now;
+  VolatilityEvaluator({
+    DateTime Function()? now,
+    Map<String, int> initialHighestTiers = const <String, int>{},
+  })  : _now = now ?? DateTime.now,
+        _highestTierByKey = Map<String, int>.of(initialHighestTiers);
 
   /// IOPV premium rate (percentage) at or above which [AlertType.etfPremiumHigh]
   /// fires.
@@ -39,11 +43,26 @@ class VolatilityEvaluator {
   final DateTime Function() _now;
 
   /// Highest tier emitted for each `tradingDate|fullSymbol|alertType` key.
-  final Map<String, int> _highestTierByKey = <String, int>{};
+  final Map<String, int> _highestTierByKey;
 
   /// Returns the escalation tier for a percentage move [pct]: one tier per
   /// full [tierStepPct] of magnitude (e.g. 3.2% => tier 1, 5.2% => tier 2).
   static int tierFor(double pct) => (pct.abs() + _epsilon) ~/ tierStepPct;
+
+  /// Copy of the cooldown table, for persistence across service restarts.
+  Map<String, int> get highestTierByKeySnapshot =>
+      Map<String, int>.of(_highestTierByKey);
+
+  /// Merges persisted cooldown entries into this instance so alerts that
+  /// already fired today are not re-emitted after a restart.
+  void restoreHighestTierByKey(Map<String, int> tiers) {
+    tiers.forEach((key, tier) {
+      final existing = _highestTierByKey[key];
+      if (existing == null || tier > existing) {
+        _highestTierByKey[key] = tier;
+      }
+    });
+  }
 
   /// Evaluates [currentQuote] against [holding] and returns the alerts that
   /// pass the cooldown filter, in rule order.

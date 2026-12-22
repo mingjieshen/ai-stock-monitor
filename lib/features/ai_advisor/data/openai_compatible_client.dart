@@ -7,6 +7,15 @@ import '../../portfolio/domain/quote.dart';
 import '../domain/diagnosis_report.dart';
 import '../domain/llm_provider_config.dart';
 
+/// Result of a single chat completion: either the assistant [content] or a
+/// sanitized [errorDescription] (API key never included).
+class ChatCompletionResult {
+  const ChatCompletionResult({this.content, this.errorDescription});
+
+  final String? content;
+  final String? errorDescription;
+}
+
 /// Minimal OpenAI-compatible chat completions client used for BYOK portfolio
 /// diagnosis.
 ///
@@ -53,6 +62,10 @@ class OpenAiCompatibleClient {
 
   /// Runs the daily portfolio diagnosis against an OpenAI-compatible provider.
   ///
+  /// When [analysisFramework] is provided (skill marketplace / framework
+  /// override), it replaces the default system prompt so the active analysis
+  /// skill steers the methodology.
+  ///
   /// Never throws: failures produce a degraded [DiagnosisReport].
   Future<DiagnosisReport> runDailyDiagnosis({
     required LlmProviderConfig provider,
@@ -61,6 +74,7 @@ class OpenAiCompatibleClient {
     required Map<String, StockQuote> quotes,
     required Map<String, KlineSummary> klines,
     required List<String> latestNews,
+    String? analysisFramework,
   }) async {
     final modelUsed = provider.modelName;
     final baseUrl = provider.baseUrl.trim().replaceFirst(_trailingSlashes, '');
@@ -86,39 +100,21 @@ class OpenAiCompatibleClient {
         klines: klines,
         latestNews: latestNews,
       );
-      final body = <String, dynamic>{
-        'model': provider.modelName,
-        'messages': <Map<String, String>>[
-          <String, String>{'role': 'system', 'content': _systemPrompt},
-          <String, String>{'role': 'user', 'content': prompt},
-        ],
-        if (_supportsTemperature(provider.modelName)) 'temperature': 0.7,
-      };
-
-      final response = await _dio.post<dynamic>(
-        '$baseUrl/chat/completions',
-        data: body,
-        options: Options(
-          headers: <String, String>{
-            'Authorization': 'Bearer $key',
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-          },
-          connectTimeout: requestTimeout,
-          sendTimeout: requestTimeout,
-          receiveTimeout: requestTimeout,
-        ),
+      final systemPrompt = _resolveSystemPrompt(analysisFramework);
+      final result = await chatCompletion(
+        provider: provider,
+        apiKey: key,
+        systemPrompt: systemPrompt,
+        userPrompt: prompt,
       );
-
-      final status = response.statusCode;
-      if (status == null || status < 200 || status >= 300) {
+      final failure = result.errorDescription;
+      if (failure != null) {
         return _degradedReport(
-          description: '大模型请求失败：HTTP ${status ?? '未知'}',
+          description: '大模型请求失败：$failure',
           modelUsed: modelUsed,
         );
       }
-
-      final content = _extractContent(response.data);
+      final content = result.content;
       if (content == null || content.trim().isEmpty) {
         return _degradedReport(
           description: '大模型返回内容为空或缺少 choices[0].message.content',
@@ -140,6 +136,75 @@ class OpenAiCompatibleClient {
         modelUsed: modelUsed,
       );
     }
+  }
+
+  /// Sends a single chat completion.
+  ///
+  /// Never throws: on network errors, non-2xx responses or missing content a
+  /// [ChatCompletionResult] with [ChatCompletionResult.errorDescription] is
+  /// returned instead. The API key is never included in any error.
+  Future<ChatCompletionResult> chatCompletion({
+    required LlmProviderConfig provider,
+    required String apiKey,
+    required String systemPrompt,
+    required String userPrompt,
+    double? temperature,
+  }) async {
+    final baseUrl = provider.baseUrl.trim().replaceFirst(_trailingSlashes, '');
+    final key = apiKey.trim();
+    if (baseUrl.isEmpty || key.isEmpty) {
+      return const ChatCompletionResult(errorDescription: '缺少 Base URL 或 API Key');
+    }
+    try {
+      final body = <String, dynamic>{
+        'model': provider.modelName,
+        'messages': <Map<String, String>>[
+          <String, String>{'role': 'system', 'content': systemPrompt},
+          <String, String>{'role': 'user', 'content': userPrompt},
+        ],
+        if (_supportsTemperature(provider.modelName))
+          'temperature': temperature ?? 0.7,
+      };
+      final response = await _dio.post<dynamic>(
+        '$baseUrl/chat/completions',
+        data: body,
+        options: Options(
+          headers: <String, String>{
+            'Authorization': 'Bearer $key',
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+          },
+          connectTimeout: requestTimeout,
+          sendTimeout: requestTimeout,
+          receiveTimeout: requestTimeout,
+        ),
+      );
+      final status = response.statusCode;
+      if (status == null || status < 200 || status >= 300) {
+        return ChatCompletionResult(
+          errorDescription: 'HTTP ${status ?? '未知'}',
+        );
+      }
+      return ChatCompletionResult(content: _extractContent(response.data));
+    } on DioException catch (error) {
+      final status = error.response?.statusCode;
+      final reason = status != null ? 'HTTP $status' : error.type.name;
+      return ChatCompletionResult(
+        errorDescription: _sanitizeErrorMessage(reason, key),
+      );
+    } catch (error) {
+      return ChatCompletionResult(
+        errorDescription: _sanitizeErrorMessage(
+          error.runtimeType.toString(),
+          key,
+        ),
+      );
+    }
+  }
+
+  static String _resolveSystemPrompt(String? analysisFramework) {
+    final framework = analysisFramework?.trim() ?? '';
+    return framework.isEmpty ? _systemPrompt : framework;
   }
 
   /// Builds the structured Chinese diagnosis prompt.
@@ -418,6 +483,23 @@ class OpenAiCompatibleClient {
       text = text.substring(0, openIndex);
     }
     return text.replaceAll(_thinkTag, '');
+  }
+
+  /// Extracts the first decodable JSON object from model output, tolerating
+  /// `<think>` blocks, code fences and surrounding prose.
+  ///
+  /// Returns `null` when no JSON object can be decoded; never throws.
+  static Map<String, dynamic>? extractJsonObject(String text) {
+    final cleaned = _stripThinkBlocks(text.replaceFirst('\uFEFF', ''));
+    final direct = _tryDecodeMap(cleaned.trim());
+    if (direct != null) {
+      return direct;
+    }
+    final scanned = _scanSegment(cleaned, _tryDecodeMap);
+    if (scanned != null) {
+      return scanned;
+    }
+    return _extractJsonObject(cleaned);
   }
 
   static Map<String, dynamic>? _extractJsonObject(String text) {

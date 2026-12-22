@@ -4,6 +4,16 @@ import 'package:dio/dio.dart';
 
 import '../../portfolio/domain/holding.dart';
 
+/// One announcement with its publish date, used for subscription push.
+class AnnouncementItem {
+  const AnnouncementItem({required this.title, required this.noticeDate});
+
+  final String title;
+
+  /// Publish date `yyyy-MM-dd HH:mm:ss`.
+  final String noticeDate;
+}
+
 /// Fetches daily market news and holding-related announcements from Eastmoney
 /// public JSON endpoints.
 ///
@@ -363,6 +373,83 @@ class MarketNewsClient {
 
   static String _normalizeKeyword(String raw) {
     return raw.trim().toLowerCase().replaceAll(_whitespace, '');
+  }
+
+  /// Fetches the latest announcements for one 6-digit [code] with publish
+  /// dates (used by the subscription push). Empty list on failure.
+  Future<List<AnnouncementItem>> fetchAnnouncementsForCode(
+    String code, {
+    int pageSize = 5,
+  }) async {
+    final trimmed = code.trim();
+    if (!_sixDigitCode.hasMatch(trimmed)) {
+      return const <AnnouncementItem>[];
+    }
+    try {
+      final response = await _dio.get<dynamic>(
+        announcementEndpoint,
+        queryParameters: <String, dynamic>{
+          'sr': '-1',
+          'page_size': '$pageSize',
+          'page_index': '1',
+          'ann_type': 'A',
+          'client_source': 'web',
+          'stock_list': trimmed,
+          'f_node': '0',
+          's_node': '0',
+        },
+        options: Options(
+          sendTimeout: _requestTimeout,
+          receiveTimeout: _requestTimeout,
+          headers: _headers,
+        ),
+      );
+      return extractAnnouncementItems(response.data);
+    } catch (_) {
+      return const <AnnouncementItem>[];
+    }
+  }
+
+  /// Extracts all announcement rows (title + notice date) from a
+  /// `security/ann` payload. Never throws.
+  static List<AnnouncementItem> extractAnnouncementItems(dynamic payload) {
+    try {
+      final map = _decodePayload(payload);
+      if (map == null) {
+        return const <AnnouncementItem>[];
+      }
+      if (map.containsKey('success') && !_isSuccessValue(map['success'])) {
+        return const <AnnouncementItem>[];
+      }
+      final data = map['data'];
+      if (data is! Map) {
+        return const <AnnouncementItem>[];
+      }
+      final list = Map<String, dynamic>.from(data)['list'];
+      if (list is! List) {
+        return const <AnnouncementItem>[];
+      }
+      final items = <AnnouncementItem>[];
+      for (final raw in list) {
+        if (raw is! Map) {
+          continue;
+        }
+        final item = Map<String, dynamic>.from(raw);
+        final title = _stringOf(item['title']);
+        if (title.isEmpty) {
+          continue;
+        }
+        items.add(
+          AnnouncementItem(
+            title: title,
+            noticeDate: _stringOf(item['notice_date']),
+          ),
+        );
+      }
+      return items;
+    } catch (_) {
+      return const <AnnouncementItem>[];
+    }
   }
 
   static Map<String, dynamic>? _decodePayload(dynamic payload) {

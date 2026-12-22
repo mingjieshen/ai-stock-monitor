@@ -1,14 +1,21 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/database/app_database.dart';
 import '../../../core/utils/trading_hours_checker.dart';
+import '../../monitor/domain/monitor_config.dart';
+import '../../monitor/presentation/monitor_config_provider.dart';
+import '../../monitor/services/background_monitor_service.dart';
 import '../data/portfolio_repository.dart';
 import '../data/tencent_quote_client.dart';
 import '../domain/holding.dart';
 import '../domain/quote.dart';
 import 'add_holding_dialog.dart';
+import 'portfolio_overview_screen.dart';
+import 'stock_detail_screen.dart';
 
 // ---------------------------------------------------------------------------
 // Shared providers (Task 4/5 can reuse or override these).
@@ -119,27 +126,45 @@ class WatchStatus {
   String get sessionText => isTradingTime ? '交易时段' : '休市';
 }
 
-/// Placeholder watch status notifier.
+/// Live watch status shown in the top bar of the holdings screen.
 ///
-/// Task 5 will wire the real foreground-service state and the 15-minute
-/// periodic refresh here, keeping the widget tree unchanged.
+/// [isRunning] reflects the real foreground-service state (queried via
+/// [BackgroundMonitorService.isRunning]) and [intervalMinutes] follows the
+/// persisted polling config, so the label always matches reality instead of
+/// promising a watch that an OEM ROM killed.
 class WatchStatusNotifier extends Notifier<WatchStatus> {
   @override
   WatchStatus build() {
+    final config =
+        ref.read(monitorConfigProvider).value ?? const MonitorConfig();
     return WatchStatus(
-      isRunning: true,
+      isRunning: false,
       isTradingTime: TradingHoursChecker.isTradingTime(DateTime.now()),
+      intervalMinutes: _clampInterval(config.intervalMinutes),
     );
   }
 
-  /// Re-evaluates the current trading session.
+  /// Re-evaluates the current trading session and polling interval.
   void refreshSession() {
+    final config =
+        ref.read(monitorConfigProvider).value ?? const MonitorConfig();
     state = WatchStatus(
       isRunning: state.isRunning,
       isTradingTime: TradingHoursChecker.isTradingTime(DateTime.now()),
+      intervalMinutes: _clampInterval(config.intervalMinutes),
+    );
+  }
+
+  /// Sets the real foreground-service running state.
+  void setRunning(bool running) {
+    state = WatchStatus(
+      isRunning: running,
+      isTradingTime: state.isTradingTime,
       intervalMinutes: state.intervalMinutes,
     );
   }
+
+  static int _clampInterval(int minutes) => minutes < 1 ? 1 : minutes;
 }
 
 final watchStatusProvider = NotifierProvider<WatchStatusNotifier, WatchStatus>(
@@ -258,20 +283,123 @@ class PortfolioScreen extends ConsumerStatefulWidget {
   ConsumerState<PortfolioScreen> createState() => _PortfolioScreenState();
 }
 
-class _PortfolioScreenState extends ConsumerState<PortfolioScreen> {
+class _PortfolioScreenState extends ConsumerState<PortfolioScreen>
+    with WidgetsBindingObserver {
   bool _isRefreshing = false;
 
-  Future<void> _handleRefresh() async {
-    if (_isRefreshing) {
-      return;
+  /// One-minute ticker that refreshes quotes once the configured polling
+  /// interval has elapsed, so the holdings screen tracks the background
+  /// monitor without manual pulls. Runs only while the app is visible.
+  ///
+  /// "Due" is derived from the tick count (one tick per minute) instead of
+  /// wall-clock time so the schedule stays deterministic in tests and drift
+  /// can never accumulate across a foreground session.
+  Timer? _autoRefreshTicker;
+  int _tickCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _startAutoRefreshTicker();
+    unawaited(_syncRunningState());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _stopAutoRefreshTicker();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      // Returning to the app: refresh immediately so the screen never shows
+      // stale prices, then restart the ticker on a fresh interval.
+      _startAutoRefreshTicker();
+      unawaited(_refreshQuotes());
+      unawaited(_syncRunningState());
+    } else if (state == AppLifecycleState.paused) {
+      _stopAutoRefreshTicker();
     }
-    setState(() => _isRefreshing = true);
+  }
+
+  void _startAutoRefreshTicker() {
+    _stopAutoRefreshTicker();
+    _tickCount = 0;
+    _autoRefreshTicker = Timer.periodic(
+      const Duration(minutes: 1),
+      (_) => unawaited(_onAutoRefreshTick()),
+    );
+  }
+
+  void _stopAutoRefreshTicker() {
+    _autoRefreshTicker?.cancel();
+    _autoRefreshTicker = null;
+  }
+
+  Future<void> _onAutoRefreshTick() async {
+    _tickCount++;
+    final config =
+        ref.read(monitorConfigProvider).value ?? const MonitorConfig();
+    final intervalMinutes =
+        config.intervalMinutes < 1 ? 1 : config.intervalMinutes;
+    final now = DateTime.now();
+    final inSession =
+        !config.onlyTradingHours || TradingHoursChecker.isTradingTime(now);
+    if (_tickCount % intervalMinutes == 0) {
+      if (inSession) {
+        await _refreshQuotes();
+      } else {
+        ref.read(watchStatusProvider.notifier).refreshSession();
+      }
+    } else {
+      ref.read(watchStatusProvider.notifier).refreshSession();
+    }
+    // Re-check the real service state every five ticks so the status line
+    // does not claim "盯盘运行中" after the system killed the service.
+    if (_tickCount % 5 == 0) {
+      unawaited(_syncRunningState());
+    }
+  }
+
+  /// Re-checks the real foreground-service state via the platform channel.
+  Future<void> _syncRunningState() async {
+    var running = false;
+    try {
+      running = await BackgroundMonitorService.instance?.isRunning() ?? false;
+    } catch (error, stackTrace) {
+      debugPrint(
+        'PortfolioScreen: isRunning check failed: $error\n$stackTrace',
+      );
+    }
+    if (mounted) {
+      ref.read(watchStatusProvider.notifier).setRunning(running);
+    }
+  }
+
+  /// Refetches quotes without the pull-to-refresh spinner; used by the
+  /// auto-refresh ticker.
+  Future<void> _refreshQuotes() async {
     ref.read(watchStatusProvider.notifier).refreshSession();
     try {
       ref.invalidate(quotesProvider);
       await ref.read(quotesProvider.future);
     } catch (_) {
       // Errors are exposed through quotesProvider's AsyncValue state.
+    }
+  }
+
+  Future<void> _handleRefresh() async {
+    if (_isRefreshing) {
+      return;
+    }
+    setState(() => _isRefreshing = true);
+    // A manual pull counts as a refresh for the auto-refresh schedule.
+    _tickCount = 0;
+    try {
+      await _refreshQuotes();
     } finally {
       if (mounted) {
         setState(() => _isRefreshing = false);
@@ -304,6 +432,16 @@ class _PortfolioScreenState extends ConsumerState<PortfolioScreen> {
     }
     ref.read(watchStatusProvider.notifier).refreshSession();
     await ref.read(holdingsProvider.notifier).reload();
+  }
+
+  /// Opens the per-stock detail screen (K-line + deep AI analysis);
+  /// long-press still jumps straight to the edit dialog.
+  void _openDetail(Holding holding) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => StockDetailScreen(holding: holding),
+      ),
+    );
   }
 
   Future<bool> _confirmDelete(Holding holding) async {
@@ -420,7 +558,8 @@ class _PortfolioScreenState extends ConsumerState<PortfolioScreen> {
         margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
-          onTap: () => _openEditDialog(holding),
+          onTap: () => _openDetail(holding),
+          onLongPress: () => _openEditDialog(holding),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
             child: Row(
@@ -490,7 +629,17 @@ class _PortfolioScreenState extends ConsumerState<PortfolioScreen> {
     return ListView(
       padding: const EdgeInsets.only(top: 4, bottom: 96),
       children: <Widget>[
-        _SummaryCard(summary: summary, quotesAsync: quotesAsync),
+        _SummaryCard(
+          summary: summary,
+          quotesAsync: quotesAsync,
+          onTap: () {
+            Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => const PortfolioOverviewScreen(),
+              ),
+            );
+          },
+        ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
           child: Row(
@@ -656,10 +805,15 @@ class _StatusBar extends StatelessWidget {
 }
 
 class _SummaryCard extends StatelessWidget {
-  const _SummaryCard({required this.summary, required this.quotesAsync});
+  const _SummaryCard({
+    required this.summary,
+    required this.quotesAsync,
+    required this.onTap,
+  });
 
   final PortfolioSummary summary;
   final AsyncValue<Map<String, StockQuote>> quotesAsync;
+  final VoidCallback onTap;
 
   String? get _note {
     final quotes = quotesAsync.value;
@@ -684,27 +838,36 @@ class _SummaryCard extends StatelessWidget {
 
     return Card(
       margin: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Row(
-              children: <Widget>[
-                Text(
-                  '持仓汇总',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const Spacer(),
-                if (note != null)
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
                   Text(
-                    note,
-                    style: theme.textTheme.bodySmall?.copyWith(color: neutral),
+                    '持仓汇总',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-              ],
-            ),
+                  const SizedBox(width: 4),
+                  Icon(
+                    Icons.chevron_right,
+                    size: 18,
+                    color: neutral,
+                  ),
+                  const Spacer(),
+                  if (note != null)
+                    Text(
+                      note,
+                      style: theme.textTheme.bodySmall?.copyWith(color: neutral),
+                    ),
+                ],
+              ),
             const SizedBox(height: 12),
             Text(
               '总持仓市值（元）',
@@ -745,7 +908,8 @@ class _SummaryCard extends StatelessWidget {
                 ),
               ],
             ),
-          ],
+            ],
+          ),
         ),
       ),
     );

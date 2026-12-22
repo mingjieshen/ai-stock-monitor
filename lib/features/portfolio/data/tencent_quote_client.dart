@@ -4,6 +4,7 @@ import 'package:dio/dio.dart';
 import 'package:fast_gbk/fast_gbk.dart';
 
 import '../../../core/utils/symbol_resolver.dart';
+import '../domain/kline_bar.dart';
 import '../domain/quote.dart';
 
 /// Client for Tencent Finance real-time quotes (`qt.gtimg.cn`) and daily
@@ -30,6 +31,33 @@ class TencentQuoteClient {
   static const int _fieldChangePercent = 32;
   static const int _fieldHigh = 33;
   static const int _fieldLow = 34;
+
+  /// Cumulative volume in lots (手).
+  static const int _fieldVolume = 36;
+
+  /// Cumulative amount in 万元.
+  static const int _fieldAmount = 37;
+
+  /// Turnover rate percentage.
+  static const int _fieldTurnoverRate = 38;
+
+  /// P/E ratio (TTM).
+  static const int _fieldPeTtm = 39;
+
+  /// Intraday amplitude percentage.
+  static const int _fieldAmplitude = 43;
+
+  /// Total market capitalization in 亿元.
+  static const int _fieldMarketCap = 45;
+
+  /// Limit-up price for today.
+  static const int _fieldLimitUp = 47;
+
+  /// Limit-down price for today.
+  static const int _fieldLimitDown = 48;
+
+  /// Volume ratio (量比).
+  static const int _fieldVolumeRatio = 49;
 
   /// Instrument type field (`ETF`, `GP-A`, `GP-A-CYB`, ...).
   static const int _fieldInstrumentType = 61;
@@ -125,6 +153,121 @@ class TencentQuoteClient {
     }
   }
 
+  /// Fetches the latest [count] daily K-line bars (前复权) for [fullSymbol].
+  ///
+  /// Returns an empty list when the response is missing, malformed, or a
+  /// network error occurs; this method never throws.
+  Future<List<KlineBar>> fetchDailyKline(
+    String fullSymbol, {
+    int count = 120,
+  }) async {
+    final resolved = SymbolResolver.resolveFullSymbol(fullSymbol);
+    if (resolved == null) {
+      return const <KlineBar>[];
+    }
+
+    try {
+      final response = await _dio.get<dynamic>(
+        '$_klineBaseUrl?param=$resolved,day,,,$count,qfq',
+      );
+      final data = response.data;
+      if (data is Map) {
+        return parseKlineBars(Map<String, dynamic>.from(data), resolved);
+      }
+      if (data is String && data.isNotEmpty) {
+        final decoded = jsonDecode(data);
+        if (decoded is Map) {
+          return parseKlineBars(Map<String, dynamic>.from(decoded), resolved);
+        }
+      }
+      return const <KlineBar>[];
+    } catch (_) {
+      return const <KlineBar>[];
+    }
+  }
+
+  /// Parses the K-line endpoint payload into chronological daily bars.
+  ///
+  /// Reads `data[fullSymbol].qfqday` (falling back to `day`), where each row
+  /// is `[date, open, close, high, low, volume, ...]` — the last element may
+  /// carry a dividend-info map, which is ignored. Never throws.
+  static List<KlineBar> parseKlineBars(
+    Map<String, dynamic> json,
+    String fullSymbol,
+  ) {
+    final data = json['data'];
+    if (data is! Map) {
+      return const <KlineBar>[];
+    }
+    final stockData = data[fullSymbol];
+    if (stockData is! Map) {
+      return const <KlineBar>[];
+    }
+
+    Object? rawRows = stockData['qfqday'];
+    if (rawRows is! List) {
+      rawRows = stockData['day'];
+    }
+    if (rawRows is! List || rawRows.isEmpty) {
+      return const <KlineBar>[];
+    }
+
+    final bars = <KlineBar>[];
+    for (final row in rawRows) {
+      if (row is! List || row.length < 6) {
+        continue;
+      }
+      final date = _parseKlineDate(row[0]);
+      final open = _parseJsonNumber(row[1]);
+      final close = _parseJsonNumber(row[2]);
+      final high = _parseJsonNumber(row[3]);
+      final low = _parseJsonNumber(row[4]);
+      final volume = _parseJsonNumber(row[5]);
+      if (date == null ||
+          open == null ||
+          close == null ||
+          high == null ||
+          low == null ||
+          volume == null) {
+        continue;
+      }
+      bars.add(
+        KlineBar(
+          date: date,
+          open: open,
+          close: close,
+          high: high,
+          low: low,
+          volume: volume,
+        ),
+      );
+    }
+    return bars;
+  }
+
+  /// Parses a `yyyy-MM-dd` date string, returning `null` on failure.
+  static DateTime? _parseKlineDate(Object? raw) {
+    if (raw is! String) {
+      return null;
+    }
+    final match = RegExp(r'^(\d{4})-(\d{2})-(\d{2})$').firstMatch(raw.trim());
+    if (match == null) {
+      return null;
+    }
+    try {
+      final year = int.parse(match.group(1)!);
+      final month = int.parse(match.group(2)!);
+      final day = int.parse(match.group(3)!);
+      final parsed = DateTime(year, month, day);
+      if (parsed.year != year || parsed.month != month || parsed.day != day) {
+        return null;
+      }
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Parses a raw Tencent quote line such as:
   /// `v_sh518880="1~黄金ETF华安~518880~7.600~7.557~...";`
   ///
@@ -189,6 +332,15 @@ class TencentQuoteClient {
       lowPrice: _parseNumberOrZero(_fieldAt(fields, _fieldLow)),
       changePercent: changePercent,
       iopvPremiumRate: iopvPremiumRate,
+      volume: _parseNumberOrNull(_fieldAt(fields, _fieldVolume)),
+      amount: _parseNumberOrNull(_fieldAt(fields, _fieldAmount)),
+      turnoverRate: _parseNumberOrNull(_fieldAt(fields, _fieldTurnoverRate)),
+      peTtm: _parseNumberOrNull(_fieldAt(fields, _fieldPeTtm)),
+      amplitude: _parseNumberOrNull(_fieldAt(fields, _fieldAmplitude)),
+      marketCap: _parseNumberOrNull(_fieldAt(fields, _fieldMarketCap)),
+      limitUpPrice: _parseNumberOrNull(_fieldAt(fields, _fieldLimitUp)),
+      limitDownPrice: _parseNumberOrNull(_fieldAt(fields, _fieldLimitDown)),
+      volumeRatio: _parseNumberOrNull(_fieldAt(fields, _fieldVolumeRatio)),
       updatedAt: _parseUpdatedAt(_fieldAt(fields, _fieldTime)),
     );
   }

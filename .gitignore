@@ -46,3 +46,7 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Local tooling
+.claude/settings.local.json
+.codegraph/

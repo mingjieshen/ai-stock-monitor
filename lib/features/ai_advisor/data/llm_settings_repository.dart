@@ -3,6 +3,23 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../../../core/constants/llm_presets.dart';
 import '../domain/llm_provider_config.dart';
 
+/// Complete snapshot of LLM settings used by the config import/export flow.
+class LlmSettingsExport {
+  const LlmSettingsExport({
+    required this.activeProvider,
+    required this.customBaseUrl,
+    required this.customModelName,
+    required this.apiKeys,
+  });
+
+  final LlmProviderId activeProvider;
+  final String customBaseUrl;
+  final String customModelName;
+
+  /// API keys keyed by provider id name, e.g. `{'deepseek': 'sk-...'}`.
+  final Map<String, String> apiKeys;
+}
+
 /// Persists BYOK LLM settings (active provider, API keys, custom endpoint).
 ///
 /// Built on `flutter_secure_storage` 11.x, where platform options are passed
@@ -109,6 +126,43 @@ class LlmSettingsRepository {
           ? const <String>[]
           : <String>[modelName],
     );
+  }
+
+  /// Collects every stored LLM setting into a single export snapshot.
+  Future<LlmSettingsExport> exportSettings() async {
+    final apiKeys = <String, String>{};
+    for (final id in LlmProviderId.values) {
+      final key = await getApiKey(id);
+      if (key != null && key.isNotEmpty) {
+        apiKeys[id.name] = key;
+      }
+    }
+    return LlmSettingsExport(
+      activeProvider: await getActiveProviderId(),
+      customBaseUrl: await getCustomBaseUrl(),
+      customModelName: await getCustomModelName(),
+      apiKeys: apiKeys,
+    );
+  }
+
+  /// Applies every field of [export] to the local storage.
+  Future<void> applyExport(LlmSettingsExport export) async {
+    for (final entry in export.apiKeys.entries) {
+      LlmProviderId? providerId;
+      for (final id in LlmProviderId.values) {
+        if (id.name == entry.key.trim().toLowerCase()) {
+          providerId = id;
+          break;
+        }
+      }
+      if (providerId == null) {
+        continue;
+      }
+      await setApiKey(providerId, entry.value);
+    }
+    await setCustomBaseUrl(export.customBaseUrl);
+    await setCustomModelName(export.customModelName);
+    await setActiveProviderId(export.activeProvider);
   }
 
   Future<String?> _read(String key) async {

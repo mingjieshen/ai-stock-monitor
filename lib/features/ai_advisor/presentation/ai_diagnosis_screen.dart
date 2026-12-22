@@ -6,6 +6,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../portfolio/domain/quote.dart';
 import '../../portfolio/presentation/portfolio_screen.dart';
+import '../../skills/data/analysis_framework.dart';
+import '../../skills/domain/analysis_skill.dart';
+import '../../skills/presentation/skill_market_screen.dart'
+    show skillRepositoryProvider;
 import '../data/market_news_client.dart';
 import '../data/openai_compatible_client.dart';
 import '../domain/diagnosis_report.dart';
@@ -147,6 +151,30 @@ class AiDiagnosisNotifier extends AsyncNotifier<AiDiagnosisState> {
         return;
       }
 
+      // Load the analysis framework override and the active skill (both
+      // optional) so the methodology steers this diagnosis.
+      String analysisFramework = '';
+      try {
+        final skillRepository = ref.read(skillRepositoryProvider);
+        final frameworkOverride =
+            await skillRepository.getFrameworkOverride();
+        final activeSkillId = await skillRepository.getActiveSkillId();
+        final AnalysisSkill? activeSkill = activeSkillId.isEmpty
+            ? null
+            : await skillRepository.getSkillById(activeSkillId);
+        analysisFramework = composeAnalysisSystemPrompt(
+          framework: frameworkOverride.isEmpty
+              ? defaultAnalysisFramework
+              : frameworkOverride,
+          skill: activeSkill,
+        );
+      } catch (error, stackTrace) {
+        debugPrint(
+          'AiDiagnosisNotifier: skill framework failed: '
+          '$error\n$stackTrace',
+        );
+      }
+
       _emit(
         AiDiagnosisState(
           report: previousReport,
@@ -227,6 +255,7 @@ class AiDiagnosisNotifier extends AsyncNotifier<AiDiagnosisState> {
             quotes: quotes,
             klines: klines,
             latestNews: latestNews,
+            analysisFramework: analysisFramework,
           );
 
       if (_isDegraded(report)) {
@@ -277,28 +306,6 @@ final aiDiagnosisProvider =
 // ---------------------------------------------------------------------------
 // Report persistence helpers
 // ---------------------------------------------------------------------------
-
-/// Serializes [report] into the JSON stored in `ai_reports.content`.
-String encodeDiagnosisReportContent(DiagnosisReport report) {
-  return jsonEncode(<String, Object?>{
-    'riskLevel': report.riskLevel,
-    'riskScore': report.riskScore,
-    'portfolioSummary': report.portfolioSummary,
-    'newsImpacts': report.newsImpacts,
-    'holdingAdvices': <Map<String, String>>[
-      for (final advice in report.holdingAdvices)
-        <String, String>{
-          'symbol': advice.symbol,
-          'name': advice.name,
-          'action': advice.action,
-          'reason': advice.reason,
-        },
-    ],
-    'generatedAt': report.generatedAt.toIso8601String(),
-    'modelUsed': report.modelUsed,
-    if (report.rawContent != null) 'rawContent': report.rawContent,
-  });
-}
 
 /// Rebuilds a [DiagnosisReport] from an `ai_reports` row written by
 /// [encodeDiagnosisReportContent].
@@ -531,6 +538,10 @@ class AiDiagnosisScreen extends ConsumerWidget {
           _HoldingAdvicesSection(advices: report.holdingAdvices),
         ] else
           _EmptyReportCard(isGenerating: isGenerating),
+        const SizedBox(height: 8),
+        _ReportHistorySection(
+          onHistoryChanged: () => ref.invalidate(aiDiagnosisProvider),
+        ),
       ],
     );
   }
@@ -1153,5 +1164,251 @@ class _CenteredError extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Report history
+// ---------------------------------------------------------------------------
+
+/// List of previously saved AI diagnosis reports (manual or auto review),
+/// newest first. Tapping a row opens its full content.
+class _ReportHistorySection extends ConsumerWidget {
+  const _ReportHistorySection({required this.onHistoryChanged});
+
+  final VoidCallback onHistoryChanged;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final theme = Theme.of(context);
+    final repository = ref.watch(portfolioRepositoryProvider);
+    return FutureBuilder<List<Map<String, Object?>>>(
+      future: repository.getAiReports(limit: 20),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const SizedBox.shrink();
+        }
+        final rows = snapshot.data ?? const <Map<String, Object?>>[];
+        if (rows.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        return Card(
+          margin: EdgeInsets.zero,
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Text(
+                      '历史报告(${rows.length})',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const Spacer(),
+                    Text(
+                      '含每日自动复盘',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                for (final row in rows.take(10))
+                  _HistoryTile(
+                    row: row,
+                    onTap: () => _showReportDetail(context, row),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _showReportDetail(BuildContext context, Map<String, Object?> row) {
+    final report = decodeDiagnosisReportRow(row);
+    if (report == null) {
+      return;
+    }
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        final theme = Theme.of(sheetContext);
+        final generatedAt = row['generated_at'] is num
+            ? DateTime.fromMillisecondsSinceEpoch(
+                (row['generated_at'] as num).toInt(),
+              )
+            : null;
+        return DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.75,
+          maxChildSize: 0.95,
+          builder: (context, scrollController) {
+            return ListView(
+              controller: scrollController,
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
+              children: <Widget>[
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.outlineVariant,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  '历史诊断报告',
+                  style: theme.textTheme.titleLarge?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '${_formatTimestamp(generatedAt)} · 模型 ${report.modelUsed}',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                _RiskCard(report: report),
+                if (report.newsImpacts.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 8),
+                  _NewsCard(newsImpacts: report.newsImpacts),
+                ],
+                if (report.holdingAdvices.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 4),
+                  _HoldingAdvicesSection(advices: report.holdingAdvices),
+                ],
+                if (report.rawContent != null) ...<Widget>[
+                  const SizedBox(height: 8),
+                  Text(
+                    '模型原始输出',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    report.rawContent!,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  static String _formatTimestamp(DateTime? time) {
+    if (time == null) {
+      return '未知时间';
+    }
+    return '${time.year}-${time.month.toString().padLeft(2, '0')}-'
+        '${time.day.toString().padLeft(2, '0')} '
+        '${time.hour.toString().padLeft(2, '0')}:'
+        '${time.minute.toString().padLeft(2, '0')}';
+  }
+}
+
+class _HistoryTile extends StatelessWidget {
+  const _HistoryTile({required this.row, required this.onTap});
+
+  final Map<String, Object?> row;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final report = decodeDiagnosisReportRow(row);
+    final generatedAt = row['generated_at'] is num
+        ? DateTime.fromMillisecondsSinceEpoch(
+            (row['generated_at'] as num).toInt(),
+          )
+        : null;
+    final riskLevel = _text(row['risk_level']);
+    final riskScore = row['risk_score'];
+    final scoreColor = riskScore is num
+        ? _riskColor(riskScore.toInt())
+        : theme.colorScheme.onSurfaceVariant;
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(
+          children: <Widget>[
+            Icon(
+              Icons.history,
+              size: 18,
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                _ReportHistorySection._formatTimestamp(generatedAt),
+                style: theme.textTheme.bodyMedium,
+              ),
+            ),
+            if (report != null && report.modelUsed.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(left: 8),
+                child: Text(
+                  report.modelUsed,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              decoration: BoxDecoration(
+                color: scoreColor.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(
+                riskLevel.isEmpty ? '未知' : '$riskLevel ${_text(riskScore)}',
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: scoreColor,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  static String _text(Object? value) {
+    if (value == null) {
+      return '';
+    }
+    return value.toString();
+  }
+
+  static Color _riskColor(int score) {
+    if (score < 0) {
+      return const Color(0xFF90A4AE);
+    }
+    if (score < 30) {
+      return const Color(0xFF43A047);
+    }
+    if (score < 60) {
+      return const Color(0xFFFB8C00);
+    }
+    return const Color(0xFFE53935);
   }
 }

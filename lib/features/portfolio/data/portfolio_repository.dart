@@ -33,6 +33,36 @@ class PortfolioRepository {
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
+  /// Saves one string value under [key] in the monitor state table.
+  ///
+  /// Used by [BackgroundMonitorService] to persist the last quote snapshot
+  /// and the per-day alert cooldown table, so a service restart (e.g. when an
+  /// aggressive OEM ROM kills the background isolate) does not lose the
+  /// rapid-move baseline or re-fire daily alerts.
+  Future<void> saveMonitorState(String key, String value) async {
+    final db = await _appDatabase.database;
+    await db.insert(AppDatabase.monitorStateTable, <String, Object?>{
+      'key': key,
+      'value': value,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  /// Loads the string value stored under [key], or `null` when absent.
+  Future<String?> loadMonitorState(String key) async {
+    final db = await _appDatabase.database;
+    final rows = await db.query(
+      AppDatabase.monitorStateTable,
+      where: 'key = ?',
+      whereArgs: <Object?>[key],
+      limit: 1,
+    );
+    if (rows.isEmpty) {
+      return null;
+    }
+    final value = rows.first['value'];
+    return value is String ? value : null;
+  }
+
   /// Deletes the holding identified by [fullSymbol].
   Future<void> deleteHolding(String fullSymbol) async {
     final db = await _appDatabase.database;
@@ -76,6 +106,48 @@ class PortfolioRepository {
       orderBy: 'created_at DESC, id DESC',
       limit: limit,
     );
+  }
+
+  /// Upserts the latest deep-analysis report for one stock (one report per
+  /// symbol; re-analyzing overwrites it).
+  Future<void> upsertStockAnalysisReport({
+    required String fullSymbol,
+    required String name,
+    required String content,
+    String? modelUsed,
+    String? skillName,
+    DateTime? generatedAt,
+  }) async {
+    final db = await _appDatabase.database;
+    await db.insert(
+      AppDatabase.stockAnalysisReportsTable,
+      <String, Object?>{
+        'full_symbol': fullSymbol,
+        'name': name,
+        'content': content,
+        'model_used': modelUsed,
+        'skill_name': skillName,
+        'generated_at': (generatedAt ?? DateTime.now()).millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// Returns the stored deep-analysis report row for [fullSymbol], or `null`.
+  Future<Map<String, Object?>?> getStockAnalysisReport(
+    String fullSymbol,
+  ) async {
+    final db = await _appDatabase.database;
+    final rows = await db.query(
+      AppDatabase.stockAnalysisReportsTable,
+      where: 'full_symbol = ?',
+      whereArgs: <Object?>[fullSymbol],
+      limit: 1,
+    );
+    if (rows.isEmpty) {
+      return null;
+    }
+    return rows.first;
   }
 
   /// Persists an AI diagnosis report for later display in the AI tab.

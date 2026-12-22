@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 灵犀盘 启动画面背景色(与启动图边缘同色,无缝衔接) -->
+    <color name="splash_background">#02071F</color>
+</resources>

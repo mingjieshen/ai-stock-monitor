@@ -181,4 +181,46 @@ class NotificationService {
     final match = RegExp(r'(\d{6})$').firstMatch(fullSymbol.trim());
     return match?.group(1) ?? fullSymbol;
   }
+
+  /// Shows a generic info notification (announcement / research / auto-review
+  /// results). Uses a deterministic [id] so repeated titles overwrite each
+  /// other instead of flooding the shade.
+  Future<void> showInfoNotification({
+    required int id,
+    required String title,
+    required String body,
+  }) async {
+    if (!_initialized) {
+      await init();
+    }
+    try {
+      await _plugin.show(
+        id: id & 0x7fffffff,
+        title: title,
+        body: body,
+        notificationDetails: NotificationDetails(
+          android: AndroidNotificationDetails(
+            alertChannelId,
+            alertChannelName,
+            channelDescription: alertChannelDescription,
+            importance: Importance.high,
+            priority: Priority.high,
+            styleInformation: BigTextStyleInformation(body),
+          ),
+          iOS: const DarwinNotificationDetails(
+            presentAlert: true,
+            presentSound: true,
+            presentBadge: true,
+            presentBanner: true,
+            presentList: true,
+            threadIdentifier: alertChannelId,
+          ),
+        ),
+      );
+    } catch (error, stackTrace) {
+      debugPrint(
+        'NotificationService.showInfoNotification failed: $error\n$stackTrace',
+      );
+    }
+  }
 }

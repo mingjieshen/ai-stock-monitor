@@ -12,6 +12,15 @@ class StockQuote {
     required this.changePercent,
     required this.updatedAt,
     this.iopvPremiumRate,
+    this.volume,
+    this.amount,
+    this.turnoverRate,
+    this.peTtm,
+    this.amplitude,
+    this.marketCap,
+    this.limitUpPrice,
+    this.limitDownPrice,
+    this.volumeRatio,
   });
 
   /// Market-prefixed symbol, e.g. `sh518880`.
@@ -43,6 +52,33 @@ class StockQuote {
 
   /// IOPV premium/discount rate percentage for ETFs, `null` for non-ETFs.
   final double? iopvPremiumRate;
+
+  /// Cumulative traded volume in lots (手), `null` when unknown.
+  final double? volume;
+
+  /// Cumulative traded amount in 万元, `null` when unknown.
+  final double? amount;
+
+  /// Turnover rate percentage, `null` when unknown.
+  final double? turnoverRate;
+
+  /// Price/earnings ratio (TTM), `null` when unknown.
+  final double? peTtm;
+
+  /// Intraday amplitude percentage, `null` when unknown.
+  final double? amplitude;
+
+  /// Total market capitalization in 亿元, `null` when unknown.
+  final double? marketCap;
+
+  /// Limit-up price for today (A-shares), `null` when unknown.
+  final double? limitUpPrice;
+
+  /// Limit-down price for today (A-shares), `null` when unknown.
+  final double? limitDownPrice;
+
+  /// Volume ratio (量比), `null` when unknown.
+  final double? volumeRatio;
 
   /// Quote timestamp reported by the feed.
   final DateTime updatedAt;

@@ -803,6 +803,37 @@ void main() {
       expect(alerts.single.message, contains('5分钟内急涨 +2.00%'));
     });
   });
+
+  test('restored cooldown table prevents re-firing after a service restart', () {
+    final evaluator = VolatilityEvaluator();
+    final holding = _holding(costPrice: 1.0);
+    final quote = _quote(
+      currentPrice: 1.06,
+      prevClose: 1.0,
+      changePercent: 6.0,
+    );
+
+    final first = evaluator.evaluate(
+      holding: holding,
+      currentQuote: quote,
+      config: const MonitorConfig(),
+      tradingDate: '2026-12-18',
+    );
+    expect(first, isNotEmpty); // dailySurge (6% >= 3%) fired in the old isolate
+
+    // Simulate a service restart: a fresh evaluator rebuilt from the
+    // persisted cooldown table must not re-emit the same alert.
+    final restored = VolatilityEvaluator(
+      initialHighestTiers: evaluator.highestTierByKeySnapshot,
+    );
+    final second = restored.evaluate(
+      holding: holding,
+      currentQuote: quote,
+      config: const MonitorConfig(),
+      tradingDate: '2026-12-18',
+    );
+    expect(second, isEmpty);
+  });
 }
 
 Holding _holding({

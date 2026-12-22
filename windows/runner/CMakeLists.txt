@@ -16,6 +16,10 @@ add_executable(${BINARY_NAME} WIN32
   "runner.exe.manifest"
 )
 
+# Source files are UTF-8 (Chinese window title); MSVC otherwise assumes the
+# system codepage and would garble the string.
+target_compile_options(${BINARY_NAME} PRIVATE "/utf-8")
+
 # Apply the standard set of build settings. This can be removed for applications
 # that need different build settings.
 apply_standard_settings(${BINARY_NAME})

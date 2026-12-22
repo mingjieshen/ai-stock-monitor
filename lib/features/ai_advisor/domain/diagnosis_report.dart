@@ -1,3 +1,27 @@
+import 'dart:convert';
+
+/// Serializes [report] into the JSON stored in `ai_reports.content`.
+String encodeDiagnosisReportContent(DiagnosisReport report) {
+  return jsonEncode(<String, Object?>{
+    'riskLevel': report.riskLevel,
+    'riskScore': report.riskScore,
+    'portfolioSummary': report.portfolioSummary,
+    'newsImpacts': report.newsImpacts,
+    'holdingAdvices': <Map<String, String>>[
+      for (final advice in report.holdingAdvices)
+        <String, String>{
+          'symbol': advice.symbol,
+          'name': advice.name,
+          'action': advice.action,
+          'reason': advice.reason,
+        },
+    ],
+    'generatedAt': report.generatedAt.toIso8601String(),
+    'modelUsed': report.modelUsed,
+    if (report.rawContent != null) 'rawContent': report.rawContent,
+  });
+}
+
 /// Actionable advice for a single holding produced by the LLM.
 class HoldingAdvice {
   const HoldingAdvice({
